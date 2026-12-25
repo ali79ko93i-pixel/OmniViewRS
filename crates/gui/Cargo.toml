@@ -15,3 +15,6 @@ rfd.workspace = true
 image.workspace = true
 serde_json.workspace = true
 omniview-core.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"

@@ -562,7 +562,7 @@ impl eframe::App for OmniViewApp {
                             .strong()
                             .color(ACCENT_CYAN),
                     );
-                    status_pill(ui, "v1.2", ACCENT_BLUE);
+                    status_pill(ui, "v1.3", ACCENT_BLUE);
                     ui.separator();
 
                     let open_btn = egui::Button::new(
@@ -1508,13 +1508,28 @@ fn highlight_color(query_lower: &str, text: &str, default: Color32) -> Color32 {
     }
 }
 
+fn load_app_icon() -> Option<egui::IconData> {
+    let png_bytes = include_bytes!("../assets/icon_64.png");
+    let img = image::load_from_memory(png_bytes).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
 fn main() -> eframe::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("OmniViewRS v1.3 — Universal File Viewer")
+        .with_inner_size([1180.0, 760.0])
+        .with_min_inner_size([760.0, 520.0])
+        .with_drag_and_drop(true);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("OmniViewRS v1.2 — Universal File Viewer")
-            .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([760.0, 520.0])
-            .with_drag_and_drop(true),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
