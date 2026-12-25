@@ -1,0 +1,17 @@
+[package]
+name = "omniview-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "OmniViewRS"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+eframe.workspace = true
+rfd.workspace = true
+image.workspace = true
+serde_json.workspace = true
+omniview-core.workspace = true
