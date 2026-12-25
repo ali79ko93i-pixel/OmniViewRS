@@ -562,7 +562,7 @@ impl eframe::App for OmniViewApp {
                             .strong()
                             .color(ACCENT_CYAN),
                     );
-                    status_pill(ui, "v1.1", ACCENT_BLUE);
+                    status_pill(ui, "v1.2", ACCENT_BLUE);
                     ui.separator();
 
                     let open_btn = egui::Button::new(
@@ -1511,7 +1511,7 @@ fn highlight_color(query_lower: &str, text: &str, default: Color32) -> Color32 {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("OmniViewRS v1.1 — Universal File Viewer")
+            .with_title("OmniViewRS v1.2 — Universal File Viewer")
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([760.0, 520.0])
             .with_drag_and_drop(true),

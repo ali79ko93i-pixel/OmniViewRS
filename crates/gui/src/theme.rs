@@ -188,14 +188,20 @@ fn shape_line(line: &str) -> String {
             }
             tokens.push((true, shape_arabic_word(&s)));
         } else if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '+' | '#' | '%' | '△' | '○' | '×' | '□') {
+            let start = i;
             let mut s = String::new();
             while i < chars.len()
                 && !is_arabic_char(chars[i])
                 && (chars[i].is_ascii_alphanumeric()
-                    || matches!(chars[i], '_' | '-' | '.' | '/' | ':' | '+' | '#' | '%' | ' '))
+                    || matches!(chars[i], '_' | '-' | '.' | '/' | ':' | '+' | '#' | '%' | ' ' | '△' | '○' | '×' | '□'))
             {
                 s.push(chars[i]);
                 i += 1;
+            }
+            if i == start {
+                tokens.push((true, c.to_string()));
+                i += 1;
+                continue;
             }
             let trimmed_end = s.trim_end_matches(' ');
             let trailing_spaces = s.len() - trimmed_end.len();
