@@ -11,6 +11,8 @@ use omniview_core::{
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::thread;
 use theme::{
     ar, card_frame, status_pill, ACCENT_AMBER, ACCENT_BLUE, ACCENT_CYAN, ACCENT_GREEN, ACCENT_PINK,
     ACCENT_RED, BG_CARD, BG_CARD_ALT, BG_DEEP, BG_PANEL, BORDER, TEXT_MUTED, TEXT_PRIMARY,
@@ -39,6 +41,129 @@ impl ViewMode {
             Self::Info => "معلومات الملف",
         }
     }
+}
+
+enum BgEvent {
+    PickedFiles(Vec<PathBuf>),
+    SaveTarget { dest: PathBuf, content: String },
+    FileLoaded(Result<LoadedTabData, String>),
+    DialogClosed,
+}
+
+struct LoadedTabData {
+    meta: FileMeta,
+    encoding: EncodingChoice,
+    raw_bytes_cache: Vec<u8>,
+    text_truncated: bool,
+    text_cache: String,
+    json_pretty: Option<String>,
+    json_error: Option<String>,
+    md_blocks: Vec<MdBlock>,
+    csv_rows: Vec<Vec<String>>,
+    zip_entries: Vec<ZipEntry>,
+    zip_loaded: bool,
+    unity_info: Option<UnityInfo>,
+    image_rgba: Option<(usize, usize, Vec<u8>)>,
+    image_error: Option<String>,
+}
+
+fn load_tab_background(path: PathBuf) -> Result<LoadedTabData, String> {
+    let meta = inspect_file(&path).map_err(|e| format!("تعذّر فحص الملف: {}", e))?;
+    let encoding = meta.suggested_encoding;
+    let unity_info = meta.unity_info.clone().or_else(|| {
+        if matches!(meta.kind, FileKind::UnityAsset | FileKind::UnityBundle) {
+            parse_unity_info(&path).ok().flatten()
+        } else {
+            None
+        }
+    });
+
+    let mut raw_bytes_cache = Vec::new();
+    let mut text_truncated = false;
+    let mut text_cache = String::new();
+    let mut json_pretty = None;
+    let mut json_error = None;
+    let mut md_blocks = Vec::new();
+    let mut csv_rows = Vec::new();
+    let mut zip_entries = Vec::new();
+    let mut zip_loaded = false;
+    let mut image_rgba = None;
+    let mut image_error = None;
+
+    if meta.is_likely_text || meta.size <= 512 * 1024 {
+        let limit = MAX_TEXT_BYTES.min(meta.size) as usize;
+        text_truncated = meta.size > MAX_TEXT_BYTES;
+        if let Ok(mut f) = File::open(&meta.path) {
+            let mut buf = vec![0u8; limit];
+            let mut total = 0;
+            while total < buf.len() {
+                match f.read(&mut buf[total..]) {
+                    Ok(0) => break,
+                    Ok(n) => total += n,
+                    Err(_) => break,
+                }
+            }
+            buf.truncate(total);
+            raw_bytes_cache = buf;
+            text_cache = decode_bytes(&raw_bytes_cache, encoding);
+            match meta.kind {
+                FileKind::Json => match serde_json::from_str::<serde_json::Value>(&text_cache) {
+                    Ok(v) => json_pretty = serde_json::to_string_pretty(&v).ok(),
+                    Err(e) => json_error = Some(e.to_string()),
+                },
+                FileKind::Markdown => md_blocks = parse_markdown(&text_cache),
+                FileKind::Csv => csv_rows = parse_csv(&text_cache, ',', 500),
+                FileKind::Tsv => csv_rows = parse_csv(&text_cache, '\t', 500),
+                _ => {}
+            }
+        }
+    }
+
+    if meta.kind == FileKind::Image {
+        if meta.size > MAX_IMAGE_BYTES {
+            image_error = Some(format!(
+                "حجم الصورة كبير جداً ({}) للمعاينة المباشرة.",
+                format_bytes(meta.size)
+            ));
+        } else {
+            match fs::read(&meta.path) {
+                Ok(bytes) => match image::load_from_memory(&bytes) {
+                    Ok(img) => {
+                        let rgba = img.to_rgba8();
+                        let w = rgba.width() as usize;
+                        let h = rgba.height() as usize;
+                        image_rgba = Some((w, h, rgba.into_raw()));
+                    }
+                    Err(e) => image_error = Some(format!("تعذّر فك الصورة: {}", e)),
+                },
+                Err(e) => image_error = Some(format!("تعذّر قراءة الملف: {}", e)),
+            }
+        }
+    }
+
+    if meta.kind == FileKind::Archive {
+        if let Ok(entries) = read_zip_entries(&meta.path, 5000) {
+            zip_entries = entries;
+        }
+        zip_loaded = true;
+    }
+
+    Ok(LoadedTabData {
+        meta,
+        encoding,
+        raw_bytes_cache,
+        text_truncated,
+        text_cache,
+        json_pretty,
+        json_error,
+        md_blocks,
+        csv_rows,
+        zip_entries,
+        zip_loaded,
+        unity_info,
+        image_rgba,
+        image_error,
+    })
 }
 
 struct OpenTab {
@@ -75,36 +200,39 @@ struct OpenTab {
 }
 
 impl OpenTab {
-    fn load(path: &Path, ctx: &egui::Context) -> anyhow::Result<Self> {
-        let meta = inspect_file(path)?;
-        let encoding = meta.suggested_encoding;
-        let unity_info = meta.unity_info.clone().or_else(|| {
-            if matches!(meta.kind, FileKind::UnityAsset | FileKind::UnityBundle) {
-                parse_unity_info(path).ok().flatten()
-            } else {
-                None
-            }
-        });
+    fn from_loaded(data: LoadedTabData, ctx: &egui::Context) -> Self {
+        let mut image_tex = None;
+        let mut image_dims = None;
+        if let Some((w, h, pixels)) = data.image_rgba {
+            let color_img = ColorImage::from_rgba_unmultiplied([w, h], &pixels);
+            let tex = ctx.load_texture(
+                format!("img_{}", data.meta.path.to_string_lossy()),
+                color_img,
+                TextureOptions::LINEAR,
+            );
+            image_dims = Some((w, h));
+            image_tex = Some(tex);
+        }
 
-        let mut tab = Self {
-            view: default_view_for(meta.kind),
-            encoding,
-            raw_bytes_cache: Vec::new(),
-            text_truncated: false,
-            text_cache: String::new(),
-            json_pretty: None,
-            json_error: None,
+        Self {
+            view: default_view_for(data.meta.kind),
+            encoding: data.encoding,
+            raw_bytes_cache: data.raw_bytes_cache,
+            text_truncated: data.text_truncated,
+            text_cache: data.text_cache,
+            json_pretty: data.json_pretty,
+            json_error: data.json_error,
             json_minified: false,
-            md_blocks: Vec::new(),
-            csv_rows: Vec::new(),
-            zip_entries: Vec::new(),
-            zip_loaded: false,
-            unity_info,
-            image_tex: None,
-            image_dims: None,
+            md_blocks: data.md_blocks,
+            csv_rows: data.csv_rows,
+            zip_entries: data.zip_entries,
+            zip_loaded: data.zip_loaded,
+            unity_info: data.unity_info,
+            image_tex,
+            image_dims,
             image_zoom: 1.0,
             image_fit: true,
-            image_error: None,
+            image_error: data.image_error,
             strings_cache: Vec::new(),
             strings_loaded: false,
             strings_min_len: 4,
@@ -116,21 +244,8 @@ impl OpenTab {
             show_line_numbers: true,
             word_wrap: true,
             search_query: String::new(),
-            meta,
-        };
-
-        // Load text buffer for text-like files or small binary files
-        if tab.meta.is_likely_text || tab.meta.size <= 512 * 1024 {
-            tab.load_text_buffer();
+            meta: data.meta,
         }
-        if tab.meta.kind == FileKind::Image {
-            tab.load_image(ctx);
-        }
-        if tab.meta.kind == FileKind::Archive {
-            tab.load_zip();
-        }
-
-        Ok(tab)
     }
 
     fn load_text_buffer(&mut self) {
@@ -183,40 +298,6 @@ impl OpenTab {
                 self.csv_rows = parse_csv(&self.text_cache, '\t', 500);
             }
             _ => {}
-        }
-    }
-
-    fn load_image(&mut self, ctx: &egui::Context) {
-        if self.meta.size > MAX_IMAGE_BYTES {
-            self.image_error = Some(format!(
-                "حجم الصورة كبير جداً ({}) للمعاينة المباشرة.",
-                format_bytes(self.meta.size)
-            ));
-            return;
-        }
-        match fs::read(&self.meta.path) {
-            Ok(bytes) => match image::load_from_memory(&bytes) {
-                Ok(img) => {
-                    let rgba = img.to_rgba8();
-                    let size = [rgba.width() as usize, rgba.height() as usize];
-                    let pixels = rgba.as_raw();
-                    let color_img = ColorImage::from_rgba_unmultiplied(size, pixels);
-                    let tex = ctx.load_texture(
-                        format!("img_{}", self.meta.path.to_string_lossy()),
-                        color_img,
-                        TextureOptions::LINEAR,
-                    );
-                    self.image_dims = Some((size[0], size[1]));
-                    self.image_tex = Some(tex);
-                    self.image_error = None;
-                }
-                Err(e) => {
-                    self.image_error = Some(format!("تعذّر فك الصورة: {}", e));
-                }
-            },
-            Err(e) => {
-                self.image_error = Some(format!("تعذّر قراءة الملف: {}", e));
-            }
         }
     }
 
@@ -306,10 +387,15 @@ struct OmniViewApp {
     show_sidebar: bool,
     status_msg: String,
     initial_args_loaded: bool,
+    tx: Sender<BgEvent>,
+    rx: Receiver<BgEvent>,
+    dialog_open: bool,
+    loading_count: usize,
 }
 
 impl Default for OmniViewApp {
     fn default() -> Self {
+        let (tx, rx) = channel();
         Self {
             tabs: Vec::new(),
             active_tab: 0,
@@ -317,44 +403,139 @@ impl Default for OmniViewApp {
             show_sidebar: true,
             status_msg: "جاهز — اسحب أي ملف هنا أو اضغط (فتح ملف)".into(),
             initial_args_loaded: false,
+            tx,
+            rx,
+            dialog_open: false,
+            loading_count: 0,
         }
     }
 }
 
 impl OmniViewApp {
-    fn open_path(&mut self, path: PathBuf, ctx: &egui::Context) {
-        // Focus existing tab if already open
+    /// Opens the native file picker on a background thread so Windows/egui never freezes!
+    fn open_file_dialog_async(&mut self, ctx: &egui::Context) {
+        if self.dialog_open {
+            return;
+        }
+        self.dialog_open = true;
+        self.status_msg = "تم فتح نافذة اختيار الملفات...".into();
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        thread::spawn(move || {
+            let picked = rfd::FileDialog::new().pick_files();
+            if let Some(paths) = picked {
+                let _ = tx.send(BgEvent::PickedFiles(paths));
+            }
+            let _ = tx.send(BgEvent::DialogClosed);
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn save_text_dialog_async(&mut self, default_name: String, content: String, ctx: &egui::Context) {
+        if self.dialog_open {
+            return;
+        }
+        self.dialog_open = true;
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        thread::spawn(move || {
+            if let Some(dest) = rfd::FileDialog::new()
+                .set_file_name(&default_name)
+                .save_file()
+            {
+                let _ = tx.send(BgEvent::SaveTarget { dest, content });
+            }
+            let _ = tx.send(BgEvent::DialogClosed);
+            ctx_c.request_repaint();
+        });
+    }
+
+    /// Loads any file on a background thread so huge .assets / .bak / .json files never freeze the UI!
+    fn open_path_async(&mut self, path: PathBuf, ctx: &egui::Context) {
         if let Some(pos) = self.tabs.iter().position(|t| t.meta.path == path) {
             self.active_tab = pos;
             self.status_msg = format!("تم التبديل إلى: {}", self.tabs[pos].meta.name);
             return;
         }
-        match OpenTab::load(&path, ctx) {
-            Ok(tab) => {
-                let name = tab.meta.name.clone();
-                let kind_lbl = tab.meta.kind.label_ar();
-                self.tabs.push(tab);
-                self.active_tab = self.tabs.len() - 1;
-                self.recent_files.retain(|p| p != &path);
-                self.recent_files.insert(0, path);
-                self.recent_files.truncate(12);
-                self.status_msg = format!("تم فتح {} ({})", name, kind_lbl);
+        self.loading_count += 1;
+        let fname = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.to_string_lossy().to_string());
+        self.status_msg = format!("جارٍ فتح {} ...", fname);
+
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        thread::spawn(move || {
+            let res = load_tab_background(path);
+            let _ = tx.send(BgEvent::FileLoaded(res));
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn poll_bg_events(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                BgEvent::DialogClosed => {
+                    self.dialog_open = false;
+                }
+                BgEvent::PickedFiles(paths) => {
+                    for p in paths {
+                        if p.is_file() {
+                            self.open_path_async(p, ctx);
+                        }
+                    }
+                }
+                BgEvent::SaveTarget { dest, content } => match fs::write(&dest, content) {
+                    Ok(_) => {
+                        self.status_msg = format!("تم حفظ النسخة: {}", dest.to_string_lossy());
+                    }
+                    Err(e) => {
+                        self.status_msg = format!("فشل الحفظ: {}", e);
+                    }
+                },
+                BgEvent::FileLoaded(res) => {
+                    self.loading_count = self.loading_count.saturating_sub(1);
+                    match res {
+                        Ok(data) => {
+                            let path = data.meta.path.clone();
+                            let name = data.meta.name.clone();
+                            let kind_lbl = data.meta.kind.label_ar();
+                            if let Some(pos) = self.tabs.iter().position(|t| t.meta.path == path) {
+                                self.active_tab = pos;
+                            } else {
+                                let tab = OpenTab::from_loaded(data, ctx);
+                                self.tabs.push(tab);
+                                self.active_tab = self.tabs.len() - 1;
+                            }
+                            self.recent_files.retain(|p| p != &path);
+                            self.recent_files.insert(0, path);
+                            self.recent_files.truncate(12);
+                            self.status_msg = format!("تم فتح {} ({})", name, kind_lbl);
+                        }
+                        Err(e) => {
+                            self.status_msg = e;
+                        }
+                    }
+                }
             }
-            Err(e) => {
-                self.status_msg = format!("تعذّر فتح الملف: {}", e);
-            }
+        }
+        if self.dialog_open || self.loading_count > 0 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
     }
 }
 
 impl eframe::App for OmniViewApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_bg_events(ctx);
+
         if !self.initial_args_loaded {
             self.initial_args_loaded = true;
             for arg in std::env::args_os().skip(1) {
                 let p = PathBuf::from(arg);
                 if p.is_file() {
-                    self.open_path(p, ctx);
+                    self.open_path_async(p, ctx);
                 }
             }
         }
@@ -364,7 +545,7 @@ impl eframe::App for OmniViewApp {
         for f in dropped {
             if let Some(path) = f.path {
                 if path.is_file() {
-                    self.open_path(path, ctx);
+                    self.open_path_async(path, ctx);
                 }
             }
         }
@@ -381,20 +562,16 @@ impl eframe::App for OmniViewApp {
                             .strong()
                             .color(ACCENT_CYAN),
                     );
-                    status_pill(ui, "v1.0", ACCENT_BLUE);
+                    status_pill(ui, "v1.1", ACCENT_BLUE);
                     ui.separator();
 
                     let open_btn = egui::Button::new(
-                        RichText::new(ar("📂 فتح ملف")).color(Color32::WHITE).strong(),
+                        RichText::new(ar("فتح ملف +")).color(Color32::WHITE).strong(),
                     )
                     .fill(ACCENT_BLUE)
                     .rounding(Rounding::same(6.0));
-                    if ui.add(open_btn).clicked() {
-                        if let Some(paths) = rfd::FileDialog::new().pick_files() {
-                            for p in paths {
-                                self.open_path(p, ctx);
-                            }
-                        }
+                    if ui.add_enabled(!self.dialog_open, open_btn).clicked() {
+                        self.open_file_dialog_async(ctx);
                     }
 
                     if !self.tabs.is_empty() {
@@ -402,20 +579,23 @@ impl eframe::App for OmniViewApp {
                         let path = self.tabs[tab_idx].meta.path.clone();
 
                         if ui
-                            .button(ar("📁 إظهار في المجلد"))
+                            .button(ar("إظهار في المجلد"))
                             .on_hover_text(ar("فتح المجلد في مستكشف الملفات"))
                             .clicked()
                         {
                             reveal_in_explorer(&path);
                         }
                         if ui
-                            .button(ar("↗ البرنامج الافتراضي"))
+                            .button(ar("البرنامج الافتراضي"))
                             .on_hover_text(ar("فتح الملف بالبرنامج الافتراضي في ويندوز"))
                             .clicked()
                         {
                             open_in_default_app(&path);
                         }
-                        if ui.button(ar("💾 حفظ نسخة نصية")).clicked() {
+                        if ui
+                            .add_enabled(!self.dialog_open, egui::Button::new(ar("حفظ نسخة نصية")))
+                            .clicked()
+                        {
                             let content = if !self.tabs[tab_idx].text_cache.is_empty() {
                                 self.tabs[tab_idx].text_cache.clone()
                             } else {
@@ -428,21 +608,12 @@ impl eframe::App for OmniViewApp {
                                     .join("\n")
                             };
                             let default_name = format!("{}.txt", self.tabs[tab_idx].meta.name);
-                            if let Some(dest) = rfd::FileDialog::new()
-                                .set_file_name(&default_name)
-                                .save_file()
-                            {
-                                match fs::write(&dest, content) {
-                                    Ok(_) => {
-                                        self.status_msg =
-                                            format!("تم حفظ النسخة: {}", dest.to_string_lossy());
-                                    }
-                                    Err(e) => {
-                                        self.status_msg = format!("فشل الحفظ: {}", e);
-                                    }
-                                }
-                            }
+                            self.save_text_dialog_async(default_name, content, ctx);
                         }
+                    }
+
+                    if self.loading_count > 0 {
+                        ui.add(egui::Spinner::new().size(16.0));
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -575,7 +746,7 @@ impl eframe::App for OmniViewApp {
                                     }
                                 }
                                 if let Some(p) = to_open {
-                                    self.open_path(p, ctx);
+                                    self.open_path_async(p, ctx);
                                 }
                             }
                         });
@@ -588,13 +759,10 @@ impl eframe::App for OmniViewApp {
             .frame(egui::Frame::none().fill(BG_DEEP).inner_margin(egui::Margin::same(10.0)))
             .show(ctx, |ui| {
                 if self.tabs.is_empty() {
-                    render_welcome(ui, is_hovering_file, &mut |ctx_ref| {
-                        if let Some(paths) = rfd::FileDialog::new().pick_files() {
-                            for p in paths {
-                                self.open_path(p, ctx_ref);
-                            }
-                        }
-                    }, ctx);
+                    let trigger_open = render_welcome(ui, is_hovering_file, self.dialog_open);
+                    if trigger_open {
+                        self.open_file_dialog_async(ctx);
+                    }
                     return;
                 }
 
@@ -751,12 +919,8 @@ impl eframe::App for OmniViewApp {
     }
 }
 
-fn render_welcome(
-    ui: &mut egui::Ui,
-    hovering: bool,
-    on_pick: &mut dyn FnMut(&egui::Context),
-    ctx: &egui::Context,
-) {
+fn render_welcome(ui: &mut egui::Ui, hovering: bool, dialog_open: bool) -> bool {
+    let mut clicked = false;
     ui.vertical_centered(|ui| {
         ui.add_space(70.0);
         let border_col = if hovering { ACCENT_CYAN } else { BORDER };
@@ -796,7 +960,7 @@ fn render_welcome(
                     });
                     ui.add_space(24.0);
                     let btn = egui::Button::new(
-                        RichText::new(ar("📂 اختيار ملف من الجهاز"))
+                        RichText::new(ar("اختيار ملف من الجهاز"))
                             .size(15.0)
                             .strong()
                             .color(Color32::WHITE),
@@ -804,8 +968,8 @@ fn render_welcome(
                     .fill(ACCENT_BLUE)
                     .min_size(vec2(220.0, 42.0))
                     .rounding(Rounding::same(8.0));
-                    if ui.add(btn).clicked() {
-                        on_pick(ctx);
+                    if ui.add_enabled(!dialog_open, btn).clicked() {
+                        clicked = true;
                     }
                     ui.add_space(10.0);
                     ui.label(
@@ -816,6 +980,7 @@ fn render_welcome(
                 });
             });
     });
+    clicked
 }
 
 fn render_preview(ui: &mut egui::Ui, tab: &mut OpenTab) {
@@ -904,7 +1069,7 @@ fn render_preview(ui: &mut egui::Ui, tab: &mut OpenTab) {
                     status_pill(ui, "JSON غير صالح", ACCENT_RED);
                     ui.label(RichText::new(err).size(12.0).color(ACCENT_RED));
                 } else {
-                    status_pill(ui, "JSON صالح ✓", ACCENT_GREEN);
+                    status_pill(ui, "JSON صالح", ACCENT_GREEN);
                 }
                 ui.separator();
                 let mut changed = false;
@@ -1011,7 +1176,7 @@ fn render_preview(ui: &mut egui::Ui, tab: &mut OpenTab) {
                     });
                 });
             } else {
-                ui.label(RichText::new(ar("جارٍ تحميل الصورة...")).color(TEXT_MUTED));
+                ui.label(RichText::new(ar("تعذّر عرض الصورة.")).color(TEXT_MUTED));
             }
         }
         FileKind::Archive => {
@@ -1041,8 +1206,8 @@ fn render_preview(ui: &mut egui::Ui, tab: &mut OpenTab) {
                     ui.label(RichText::new(ar("المضغوط")).strong().color(ACCENT_CYAN));
                     ui.end_row();
                     for e in filtered.iter().take(2000) {
-                        let icon = if e.is_dir { "📁 " } else { "📄 " };
-                        ui.label(format!("{}{}", icon, e.name));
+                        let prefix = if e.is_dir { "[DIR] " } else { "" };
+                        ui.label(format!("{}{}", prefix, e.name));
                         ui.label(format_bytes(e.uncompressed_size));
                         ui.label(format_bytes(e.compressed_size));
                         ui.end_row();
@@ -1081,7 +1246,7 @@ fn render_preview(ui: &mut egui::Ui, tab: &mut OpenTab) {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new(ar("🔍 استخراج النصوص المخفية"))
+                                RichText::new(ar("استخراج النصوص المخفية"))
                                     .color(Color32::WHITE)
                                     .strong(),
                             )
@@ -1092,7 +1257,7 @@ fn render_preview(ui: &mut egui::Ui, tab: &mut OpenTab) {
                         tab.view = ViewMode::Strings;
                         tab.ensure_strings_loaded();
                     }
-                    if ui.button(ar("🧱 فتح في عارض Hex")).clicked() {
+                    if ui.button(ar("فتح في عارض Hex")).clicked() {
                         tab.view = ViewMode::Hex;
                     }
                 });
@@ -1346,7 +1511,7 @@ fn highlight_color(query_lower: &str, text: &str, default: Color32) -> Color32 {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("OmniViewRS v1.0 — Universal File Viewer")
+            .with_title("OmniViewRS v1.1 — Universal File Viewer")
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([760.0, 520.0])
             .with_drag_and_drop(true),
